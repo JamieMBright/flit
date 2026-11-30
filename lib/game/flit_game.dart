@@ -5,7 +5,6 @@ import 'package:flame/game.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
-import '../core/services/audio_manager.dart';
 import '../core/services/error_service.dart';
 import '../core/services/game_settings.dart';
 import '../core/theme/flit_colors.dart';
@@ -35,8 +34,66 @@ final _log = GameLog.instance;
 /// The world is rendered via a GPU fragment shader (globe.frag) with
 /// fallback to the Canvas 2D renderer (default world: blue ocean, green
 /// land, country outlines) if the shader fails to load.
-/// Speed levels for flight control.
-enum FlightSpeed { slow, medium, fast }
+/// Continuous throttle math shared by the game loop and focused tests.
+///
+/// The midpoint is deliberately an anchor rather than a simple average: it
+/// preserves the old medium pace while making every value between the old
+/// slow and fast endpoints reachable.
+class FlightThrottle {
+  const FlightThrottle._();
+
+  static const double min = 0.0;
+  static const double mediumAnchor = 0.5;
+  static const double max = 1.0;
+  static const double adjustmentRate = 0.75;
+
+  static const double slowMultiplier = 0.5;
+  static const double mediumMultiplier = 1.0;
+  static const double fastMultiplier = 2.5;
+
+  static const double flatSlowMultiplier = 0.4;
+  static const double flatMediumMultiplier = 0.8;
+  static const double flatFastMultiplier = 1.5;
+
+  static double launchDefault({required bool fullSpeed}) {
+    return fullSpeed ? max : min;
+  }
+
+  static double multiplier(
+    double throttle, {
+    required bool flatMap,
+  }) {
+    final t = throttle.clamp(min, max);
+    final double slow;
+    final double medium;
+    final double fast;
+    if (flatMap) {
+      slow = flatSlowMultiplier;
+      medium = flatMediumMultiplier;
+      fast = flatFastMultiplier;
+    } else {
+      slow = slowMultiplier;
+      medium = mediumMultiplier;
+      fast = fastMultiplier;
+    }
+
+    if (t <= mediumAnchor) {
+      return slow + (medium - slow) * (t / mediumAnchor);
+    }
+    return medium +
+        (fast - medium) * ((t - mediumAnchor) / (max - mediumAnchor));
+  }
+
+  static double applyInput(
+    double throttle,
+    double input,
+    double dt, {
+    double rate = adjustmentRate,
+  }) {
+    if (dt <= 0 || input == 0) return throttle.clamp(min, max);
+    return (throttle + input.clamp(-1.0, 1.0) * rate * dt).clamp(min, max);
+  }
+}
 
 /// Phases of the game launch animation.
 ///
@@ -49,12 +106,9 @@ class FlitGame extends FlameGame
     with HasKeyboardHandlerComponents, TapDetector {
   FlitGame({
     this.onGameReady,
-    this.onAltitudeChanged,
     this.onError,
     this.onWaypointSet,
     this.onKeyboardTurn,
-    this.onKeyboardSpeedChanged,
-    this.onKeyboardAltitudeToggle,
     this.fuelBoostMultiplier = 1.0,
     this.isChallenge = false,
     this.planeColorScheme,
@@ -81,18 +135,15 @@ class FlitGame extends FlameGame
   FlatMapRenderer? _flatMapRenderer;
 
   final VoidCallback? onGameReady;
-  final void Function(bool isHigh)? onAltitudeChanged;
 
   /// Called when the player taps the globe to set a waypoint.
   final VoidCallback? onWaypointSet;
 
   /// Keyboard-input notifications for the tutorial. On-screen buttons notify
   /// the tutorial overlay directly from `play_screen`; keyboard input is
-  /// handled inside the game loop, so these callbacks let a keyboard steer /
-  /// speed change / altitude toggle count as a valid tutorial attempt too.
+  /// handled inside the game loop, so this callback lets keyboard steering
+  /// count as a valid tutorial attempt too.
   final VoidCallback? onKeyboardTurn;
-  final VoidCallback? onKeyboardSpeedChanged;
-  final VoidCallback? onKeyboardAltitudeToggle;
 
   /// Called when the game loop hits an unrecoverable error.
   final void Function(Object error, StackTrace? stack)? onError;
@@ -204,8 +255,16 @@ class FlitGame extends FlameGame
   /// Set by showHintWayline, auto-clears after a few seconds.
   Vector2? _hintTarget;
 
-  /// Current flight speed setting.
-  FlightSpeed _flightSpeed = FlightSpeed.slow;
+  /// Normalized continuous throttle. 0 = legacy slow endpoint, 1 = fast.
+  double _throttle = FlightThrottle.min;
+
+  /// Keyboard throttle direction: -1 down, 0 neutral, +1 up.
+  int _keyThrottleDirection = 0;
+
+  /// Active compact-control throttle input. Unlike [setThrottle], this is
+  /// applied over time in the game loop and therefore remains frame-rate
+  /// independent.
+  double _controlThrottleInput = 0.0;
 
   /// Globe hit-test utility (screen-tap → lat/lng).
   final GlobeHitTest _hitTest = const GlobeHitTest();
@@ -223,6 +282,12 @@ class FlitGame extends FlameGame
 
   /// How long the current button turn has been held (seconds).
   double _buttonTurnHoldTime = 0.0;
+
+  /// Signed continuous turn strength supplied by the central joystick.
+  double _joystickTurn = 0.0;
+
+  /// Whether a joystick pointer is currently held, including at centre.
+  bool _joystickActive = false;
 
   /// Wayline overlay renderer (draws translucent line to waymarker).
   WaylineRenderer? _waylineRenderer;
@@ -246,7 +311,7 @@ class FlitGame extends FlameGame
 
   /// How often to check country (seconds).
   /// Must be short enough that at max speed the plane doesn't skip over
-  /// small countries between checks. At high altitude + fast speed the
+  /// small countries between checks. At maximum speed the
   /// plane covers ~5.8°/s, so 0.1 s → 0.58° per check — safe for most
   /// countries.
   static const double _countryCheckInterval = 0.1;
@@ -285,7 +350,7 @@ class FlitGame extends FlameGame
 
   /// Base fuel burn rate per second at normal speed.
   /// At 1/90 per second, a full base tank lasts 90 seconds.
-  static const double _baseFuelBurnRate = 1.0 / 90.0;
+  static const double _baseFuelBurnRate = 1.0 / 70.0;
 
   /// Fuel cost for using a hint (each tier costs 5% of base tank).
   static const double _hintFuelCost = 0.05;
@@ -319,7 +384,6 @@ class FlitGame extends FlameGame
   }
 
   bool get isPlaying => _isPlaying;
-  bool get isHighAltitude => _plane.isHighAltitude;
   PlaneComponent get plane => _plane;
   String? get currentClue => _currentClue;
   bool get isShaderActive => _shaderReady;
@@ -346,53 +410,39 @@ class FlitGame extends FlameGame
   /// Used by WaylineRenderer to display a temporary wayline without steering.
   Vector2? get hintTarget => _hintTarget;
 
-  /// Current flight speed setting.
-  FlightSpeed get flightSpeed => _flightSpeed;
+  /// Current normalized throttle, exposed for the HUD gauge.
+  double get throttle => _throttle;
 
-  /// Set flight speed from HUD controls.
-  void setFlightSpeed(FlightSpeed speed) {
-    _flightSpeed = speed;
-    _log.info('game', 'Speed changed', data: {'speed': speed.name});
+  /// Set throttle directly, clamped to the normalized range.
+  void setThrottle(double value) {
+    final next = value.clamp(FlightThrottle.min, FlightThrottle.max);
+    if (next == _throttle) return;
+    _throttle = next;
+    _log.debug('game', 'Throttle changed', data: {'throttle': _throttle});
   }
 
-  /// Speed multiplier based on current flight speed setting.
-  /// Different scales for ascend (globe cruising) vs descend (map exploration).
-  /// Ascend base speed is 36 units/s, descend base is 3.6 units/s (10% of high).
+  /// Apply a small direct throttle increment, used by D-pad taps.
+  void adjustThrottle(double delta) => setThrottle(_throttle + delta);
+
+  /// Apply one of the optional keyboard presets without reintroducing speed
+  /// tiers as runtime state.
+  void setThrottlePreset(int preset) {
+    switch (preset) {
+      case 1:
+        setThrottle(FlightThrottle.min);
+      case 2:
+        setThrottle(FlightThrottle.mediumAnchor);
+      case 3:
+        setThrottle(FlightThrottle.max);
+    }
+  }
+
+  /// Speed multiplier based on continuous throttle.
   double get _speedMultiplier {
-    if (isFlatMapMode) {
-      // Flat map regional mode: medium speed for exploring a bounded region.
-      // Slightly faster than descent mode since the map is more zoomed out.
-      switch (_flightSpeed) {
-        case FlightSpeed.slow:
-          return 0.4;
-        case FlightSpeed.medium:
-          return 0.8;
-        case FlightSpeed.fast:
-          return 1.5;
-      }
-    }
-    if (_planeReady && !_plane.isHighAltitude) {
-      // Descend mode: really slow for cruising / exploring the OSM map.
-      // Effective speeds: slow ≈ 1.1, medium ≈ 2.2, fast ≈ 3.6 units/s.
-      switch (_flightSpeed) {
-        case FlightSpeed.slow:
-          return 0.3;
-        case FlightSpeed.medium:
-          return 0.6;
-        case FlightSpeed.fast:
-          return 1.0;
-      }
-    }
-    // Ascend mode: fast globe traversal.
-    // Effective speeds: slow = 18, medium = 36, fast = 90 units/s.
-    switch (_flightSpeed) {
-      case FlightSpeed.slow:
-        return 0.5;
-      case FlightSpeed.medium:
-        return 1.0;
-      case FlightSpeed.fast:
-        return 2.5;
-    }
+    return FlightThrottle.multiplier(
+      _throttle,
+      flatMap: isFlatMapMode,
+    );
   }
 
   /// World position as (longitude, latitude) degrees.
@@ -425,14 +475,14 @@ class FlitGame extends FlameGame
   double get cameraHeadingBearing => _cameraHeading + pi / 2;
 
   /// Get current camera distance from globe center (in globe radii).
-  /// Returns the distance based on current altitude for zoom-aware calculations.
+  /// Returns the current camera distance for zoom-aware calculations.
   /// Used for contrail positioning that adjusts with camera zoom.
   double get cameraDistance {
     if (_globeRenderer != null) {
       return _globeRenderer!.camera.currentDistance;
     }
-    // Fallback for Canvas renderer - use high altitude distance
-    return CameraState.highAltitudeDistance;
+    // Fallback for Canvas renderer - use the normal globe camera distance.
+    return CameraState.normalCameraDistance;
   }
 
   /// Project a world position (lng, lat) to screen coordinates.
@@ -600,15 +650,6 @@ class FlitGame extends FlameGame
 
   @override
   Color backgroundColor() {
-    if (_planeReady) {
-      final alt = _plane.continuousAltitude;
-      if (alt < 0.6) {
-        // Fade background to transparent as altitude drops below 0.6,
-        // allowing the DescentMapView behind to show through smoothly.
-        final alpha = (alt / 0.6).clamp(0.0, 1.0);
-        return FlitColors.oceanDeep.withOpacity(alpha);
-      }
-    }
     return FlitColors.oceanDeep;
   }
 
@@ -696,19 +737,6 @@ class FlitGame extends FlameGame
       await add(CountryBorderOverlay());
 
       _plane = PlaneComponent(
-        onAltitudeChanged: (isHigh) {
-          _log.info('game', 'Altitude changed', data: {'isHigh': isHigh});
-          try {
-            onAltitudeChanged?.call(isHigh);
-          } catch (e, st) {
-            _log.error(
-              'game',
-              'onAltitudeChanged callback failed',
-              error: e,
-              stackTrace: st,
-            );
-          }
-        },
         colorScheme: planeColorScheme,
         wingSpan: planeWingSpan ?? 26.0,
         equippedPlaneId: equippedPlaneId,
@@ -970,20 +998,14 @@ class FlitGame extends FlameGame
     // Fuel depletion no longer ends the round. Running out of fuel simply
     // means no fuel bonus at the end. License fuelBoost reduces burn rate.
     if (fuelEnabled && _fuel > 0) {
-      // Burn rate scales with speed setting AND altitude:
-      //   - Faster speeds burn more fuel (2.5× at fast vs 0.5× at slow)
-      //   - Descent mode burns much less (25% of ascend rate) to encourage
-      //     exploration without fuel anxiety
-      final isLow = _planeReady && !_plane.isHighAltitude;
-      final altitudeFactor = isLow ? 0.25 : 1.0;
+      // Burn rate scales continuously with throttle:
+      //   - Faster throttle burns more fuel (2.5x at fast vs 0.5x at slow)
       // Effective efficiency = plane attribute × license boost.
       // fuelBoostMultiplier is (1.0 + licenseBoost/100), so a 15% license
       // boost gives 1.15× efficiency → 15% slower burn.
       final effectiveEfficiency = planeFuelEfficiency * fuelBoostMultiplier;
-      final burnRate = _baseFuelBurnRate *
-          _speedMultiplier *
-          altitudeFactor /
-          effectiveEfficiency;
+      final burnRate =
+          _baseFuelBurnRate * _speedMultiplier * 1.0 / effectiveEfficiency;
       _fuel = (_fuel - burnRate * dt).clamp(0.0, maxFuel);
     }
 
@@ -1002,7 +1024,6 @@ class FlitGame extends FlameGame
     if (!_shaderReady && _worldMap != null) {
       _worldMap!.setCameraCenter(_cameraOffsetPosition);
       _worldMap!.setCameraHeading(cameraHeadingBearing);
-      _worldMap!.setAltitude(high: _plane.isHighAltitude);
     }
 
     // Update plane visual heading.
@@ -1059,9 +1080,16 @@ class FlitGame extends FlameGame
   /// Turn input (keyboard/button or waymarker auto-steer) modifies the
   /// heading before each movement step, curving the flight path.
   void _updateMotion(double dt) {
-    // --- Process turn input (keyboard/button progressive, waymarker auto-steer) ---
+    // --- Process throttle and turn input (waymarker follows below) ---
+    _updateThrottle(dt);
     _updateTurnInput(dt);
     _updateWaymarkerSteering(dt);
+
+    // Calculate actual speed before turning so the turn radius responds in
+    // the same frame as a throttle change.
+    final speed = _plane.currentSpeedContinuous * _speedMultiplier * planeSpeed;
+    _plane.setFlightSpeedForTurning(speed);
+    _plane.effectiveSpeedFactor = speed / PlaneComponent.normalFlightSpeed;
 
     // --- Apply turn to heading ---
     // planeHandling multiplier makes nimble planes turn tighter.
@@ -1077,13 +1105,7 @@ class FlitGame extends FlameGame
       }
     }
 
-    // planeSpeed multiplier makes faster planes cover more ground.
-    final speed = _plane.currentSpeedContinuous * _speedMultiplier * planeSpeed;
     final angularDist = speed * _speedToAngular * dt; // radians on unit sphere
-
-    // Tell the plane its effective speed factor so bank animation scales with
-    // flight speed (slow flight → gradual tilt, fast flight → snappy tilt).
-    _plane.effectiveSpeedFactor = speed / PlaneComponent.highAltitudeSpeed;
 
     if (angularDist < 1e-12) return; // Avoid division by zero when stationary
 
@@ -1246,15 +1268,8 @@ class FlitGame extends FlameGame
       // Smooth ease-out: camera heading chases plane heading.
       // During turns, reduce the tracking speed so the camera lags behind,
       // creating a gradual "catch-up" effect.
-      //
-      // In descent mode the plane moves slowly so we need much tighter
-      // camera tracking — otherwise the camera drifts far behind during
-      // turns, making controls feel broken and unresponsive.
       final turnMag = _plane.turnDirection.abs();
-      final isLow = _planeReady && !_plane.isHighAltitude;
-      // High altitude: lag up to 80% during turns (cinematic).
-      // Low altitude: lag up to 50% during turns (smooth but responsive).
-      final lagFactor = isLow ? 0.5 : 0.8;
+      final lagFactor = 0.8;
       final easeRate = _cameraHeadingEaseRate * (1.0 - turnMag * lagFactor);
       final factor = 1.0 - exp(-easeRate * dt);
       _cameraHeading = _lerpAngle(_cameraHeading, _heading, factor);
@@ -1363,6 +1378,37 @@ class FlitGame extends FlameGame
     return lng;
   }
 
+  // -- Continuous throttle input -------------------------------------------
+
+  /// Applies keyboard and compact-control throttle input over [dt].
+  ///
+  /// The keyboard state is polled as well as updated by key events so a lost
+  /// browser key-up cannot leave the aircraft accelerating forever. Unlike
+  /// steering, vertical input never touches [_waymarker].
+  void _updateThrottle(double dt) {
+    final keys = HardwareKeyboard.instance.logicalKeysPressed;
+    var keyDirection = 0;
+    if (keys.contains(LogicalKeyboardKey.arrowUp) ||
+        keys.contains(LogicalKeyboardKey.keyW)) {
+      keyDirection += 1;
+    }
+    if (keys.contains(LogicalKeyboardKey.arrowDown) ||
+        keys.contains(LogicalKeyboardKey.keyS)) {
+      keyDirection -= 1;
+    }
+    _keyThrottleDirection = keyDirection;
+
+    // A compact touch control has priority while it is held. Keyboard input
+    // remains available for the other hand and when no surface is active.
+    final input = _controlThrottleInput.abs() > 0
+        ? _controlThrottleInput
+        : _keyThrottleDirection.toDouble();
+    final next = FlightThrottle.applyInput(_throttle, input, dt);
+    if (next != _throttle) {
+      _throttle = next;
+    }
+  }
+
   // -- Progressive turn input --
 
   /// Applies progressive turning from keyboard and on-screen buttons.
@@ -1396,16 +1442,20 @@ class FlitGame extends FlameGame
       _keyTurnDir = polledDir;
     }
 
-    // Combine keyboard and button input (button overrides keyboard).
+    // The joystick overrides discrete touch buttons and keyboard input while
+    // its pointer is held, including when the knob is centred.
+    final joystickActive = _joystickActive;
     final dir = _buttonTurnDir != 0 ? _buttonTurnDir : _keyTurnDir;
 
-    if (dir != 0) {
+    if (joystickActive || dir != 0) {
+      if (joystickActive) {
+        final invert = GameSettings.instance.invertControls ? -1.0 : 1.0;
+        _plane.setTurnDirection(_joystickTurn * invert);
+        _waymarker = null;
+        return;
+      }
       // Ramp up hold time and compute progressive strength.
-      // In descent mode, scale ramp rate slightly faster (1.3×) so the plane
-      // responds despite the lower movement speed, but without making turns
-      // feel too severe or jerky.
-      final isLow = _planeReady && !_plane.isHighAltitude;
-      final rampDt = isLow ? dt * 1.3 : dt;
+      final rampDt = dt;
       if (_buttonTurnDir != 0) {
         _buttonTurnHoldTime += rampDt;
       }
@@ -1417,8 +1467,6 @@ class FlitGame extends FlameGame
 
       // Progressive curve: starts at 0.08, reaches 1.0 after ~0.6s.
       // Scale ramp speed with turn sensitivity setting (default 0.5 → 1.0x).
-      // In descent mode the faster ramp-up + higher base turn rate gives
-      // immediate, snappy steering that matches the slower movement.
       final sensitivityScale = GameSettings.instance.turnSensitivity / 0.5;
       final strength =
           (0.08 + holdTime * holdTime * 4.5 * sensitivityScale).clamp(0.0, 1.0);
@@ -1477,10 +1525,7 @@ class FlitGame extends FlameGame
     final baseTurnStrength = (diff / (pi * 0.25)).clamp(-1.0, 1.0);
 
     // Smooth ramp-up: ease into the turn so the plane doesn't snap instantly.
-    // In descent mode, ramp up faster (0.25s vs 0.6s) since the plane is slow
-    // and delayed response feels broken.
-    final isLow = _planeReady && !_plane.isHighAltitude;
-    final rampDuration = isLow ? 0.25 : 0.6;
+    const rampDuration = 0.6;
     final rampUp = (_waymarkerAge / rampDuration).clamp(0.0, 1.0);
     final turnStrength = baseTurnStrength * distanceFactor * rampUp;
     if (turnStrength.abs() < 0.02) {
@@ -1680,35 +1725,18 @@ class FlitGame extends FlameGame
       onKeyboardTurn?.call();
     }
 
-    // Altitude toggle on key-down only (not hold).
-    // Disabled in flat map mode — regional modes have no altitude concept.
     if (event is KeyDownEvent) {
-      // Altitude: Space / ArrowUp / ArrowDown, plus Ctrl (the classic descend
-      // key). Any of these toggles altitude and counts as a tutorial attempt.
-      if (!isFlatMapMode &&
-          (event.logicalKey == LogicalKeyboardKey.space ||
-              event.logicalKey == LogicalKeyboardKey.arrowUp ||
-              event.logicalKey == LogicalKeyboardKey.arrowDown ||
-              event.logicalKey == LogicalKeyboardKey.controlLeft ||
-              event.logicalKey == LogicalKeyboardKey.controlRight)) {
-        _plane.toggleAltitude();
-        AudioManager.instance.playSfx(SfxType.altitudeChange);
-        onKeyboardAltitudeToggle?.call();
-      }
-
-      // Speed controls: 1/2/3 keys (with or without ctrl)
+      // Optional throttle presets. These are shortcuts, not runtime speed
+      // states, and are intentionally omitted from the tutorial.
       if (event.logicalKey == LogicalKeyboardKey.digit1 ||
           event.logicalKey == LogicalKeyboardKey.numpad1) {
-        setFlightSpeed(FlightSpeed.slow);
-        onKeyboardSpeedChanged?.call();
+        setThrottlePreset(1);
       } else if (event.logicalKey == LogicalKeyboardKey.digit2 ||
           event.logicalKey == LogicalKeyboardKey.numpad2) {
-        setFlightSpeed(FlightSpeed.medium);
-        onKeyboardSpeedChanged?.call();
+        setThrottlePreset(2);
       } else if (event.logicalKey == LogicalKeyboardKey.digit3 ||
           event.logicalKey == LogicalKeyboardKey.numpad3) {
-        setFlightSpeed(FlightSpeed.fast);
-        onKeyboardSpeedChanged?.call();
+        setThrottlePreset(3);
       }
     }
 
@@ -1745,6 +1773,7 @@ class FlitGame extends FlameGame
     required Vector2 targetPosition,
     required String clue,
     double? heading,
+    double initialThrottle = FlightThrottle.min,
   }) {
     _log.info(
       'game',
@@ -1776,7 +1805,9 @@ class FlitGame extends FlameGame
     _currentClue = clue;
     _waymarker = null; // clear any previous waymarker
     _hintTarget = null; // clear any previous hint
-    _flightSpeed = FlightSpeed.slow; // reset speed — always start slow
+    _throttle = initialThrottle.clamp(FlightThrottle.min, FlightThrottle.max);
+    _keyThrottleDirection = 0;
+    _controlThrottleInput = 0.0;
     _fuel = maxFuel; // full tank (includes licence bonus)
     // Start launch animation sequence.
     _launchPhase = LaunchPhase.positioning;
@@ -1817,10 +1848,65 @@ class FlitGame extends FlameGame
     if (direction == 0) _buttonTurnHoldTime = 0.0;
   }
 
+  /// Set continuous joystick turn strength in the range [-1, 1].
+  void setJoystickTurn(double strength) {
+    setJoystickInput(steering: strength, throttle: _controlThrottleInput);
+  }
+
+  /// Set steering from either compact control surface. The input remains
+  /// independent from throttle so vertical adjustments never cancel a
+  /// waypoint and horizontal input always does.
+  void setControlSteering(double strength) {
+    _joystickActive = true;
+    _joystickTurn = strength.clamp(-1.0, 1.0);
+  }
+
+  /// Set simultaneous joystick steering and throttle input.
+  ///
+  /// The vertical value is consumed over time by [_updateThrottle]; releasing
+  /// the joystick clears the input but leaves [_throttle] at its new value.
+  void setJoystickInput({required double steering, required double throttle}) {
+    _joystickActive = true;
+    _joystickTurn = steering.clamp(-1.0, 1.0);
+    _controlThrottleInput = throttle.clamp(-1.0, 1.0);
+  }
+
+  /// Release the central joystick and return control to other inputs.
+  void releaseJoystickTurn() {
+    _joystickActive = false;
+    _joystickTurn = 0.0;
+    _controlThrottleInput = 0.0;
+  }
+
+  /// Set D-pad hold input. A zero value releases throttle adjustment without
+  /// changing the current throttle.
+  void setThrottleInput(double input) {
+    _controlThrottleInput = input.clamp(-1.0, 1.0);
+  }
+
   /// Release on-screen button turn.
   void releaseButtonTurn() {
     _buttonTurnDir = 0;
     _buttonTurnHoldTime = 0.0;
+  }
+
+  /// Neutralize all active manual input. The current throttle is preserved.
+  /// Called on route exit, pause, orientation changes, and control swaps.
+  void neutralizeInput() {
+    _keyTurnDir = 0;
+    _keyTurnHoldTime = 0.0;
+    _buttonTurnDir = 0;
+    _buttonTurnHoldTime = 0.0;
+    _joystickActive = false;
+    _joystickTurn = 0.0;
+    _controlThrottleInput = 0.0;
+    if (_planeReady) _plane.releaseTurn();
+  }
+
+  @override
+  void onRemove() {
+    neutralizeInput();
+    super.onRemove();
   }
 
   /// Check if plane is near target using great-circle distance.

@@ -3,26 +3,31 @@ import 'dart:math' as math;
 import 'package:flame/components.dart';
 import 'package:flutter/material.dart';
 
+import '../../core/services/game_settings.dart';
 import '../../core/theme/flit_colors.dart';
 import '../../core/widgets/country_flag.dart';
 import '../../core/widgets/country_outline_painter.dart';
+import '../../core/widgets/flight_control_widgets.dart';
 import '../clues/clue_types.dart';
-import '../flit_game.dart';
 import '../session/game_session.dart';
 
-/// Game HUD overlay showing clues, timer, altitude indicator, speed controls,
+/// Game HUD overlay showing clues, timer, throttle controls,
 /// and exit button. Styled with a vintage atlas / lo-fi pop art aesthetic.
 class GameHud extends StatelessWidget {
   const GameHud({
     super.key,
-    required this.isHighAltitude,
     required this.elapsedTime,
     this.currentClue,
-    this.onAltitudeToggle,
     this.onExit,
     this.onSettings,
-    this.currentSpeed = FlightSpeed.medium,
-    this.onSpeedChanged,
+    this.controlMode = ControlMode.classic,
+    this.controlPlacement = ControlPlacement.lowerCenter,
+    this.clueTrigger = ClueTrigger.button,
+    this.throttle = 0.0,
+    this.compactControlSurface,
+    this.onThrottleChanged,
+    this.onThrottleIncrement,
+    this.onThrottleDecrement,
     this.onHint,
     this.hintTier = 0,
     this.revealedCountry,
@@ -36,14 +41,18 @@ class GameHud extends StatelessWidget {
     this.onSkipClue,
   });
 
-  final bool isHighAltitude;
   final Duration elapsedTime;
   final Clue? currentClue;
-  final VoidCallback? onAltitudeToggle;
   final VoidCallback? onExit;
   final VoidCallback? onSettings;
-  final FlightSpeed currentSpeed;
-  final ValueChanged<FlightSpeed>? onSpeedChanged;
+  final ControlMode controlMode;
+  final ControlPlacement controlPlacement;
+  final ClueTrigger clueTrigger;
+  final double throttle;
+  final Widget? compactControlSurface;
+  final ValueChanged<double>? onThrottleChanged;
+  final VoidCallback? onThrottleIncrement;
+  final VoidCallback? onThrottleDecrement;
   final VoidCallback? onHint;
   final int hintTier;
   final String? revealedCountry;
@@ -166,32 +175,184 @@ class GameHud extends StatelessWidget {
                   padding: const EdgeInsets.only(bottom: 8),
                   child: _FuelGauge(level: fuelLevel!, maxFuel: maxFuel),
                 ),
-              // Bottom row: Speed controls, Altitude indicator, Hint button
-              Row(
-                mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-                children: [
-                  // Hint button
-                  if (hintTier < 4 && onHint != null)
-                    _HintButton(tier: hintTier, onTap: onHint),
-                  // Speed controls
-                  Flexible(
-                    child: _SpeedControls(
-                      current: currentSpeed,
-                      onChanged: onSpeedChanged,
+              if (controlMode == ControlMode.classic)
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+                  children: [
+                    if (hintTier < 4 && onHint != null)
+                      _HintButton(tier: hintTier, onTap: onHint),
+                    Flexible(
+                      child: ClassicThrottleControl(
+                        value: throttle,
+                        onChanged: onThrottleChanged ?? (_) {},
+                        onIncrement: onThrottleIncrement,
+                        onDecrement: onThrottleDecrement,
+                      ),
+                    ),
+                  ],
+                )
+              else
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 12),
+                  child: Align(
+                    alignment: _compactAlignment,
+                    child: _CompactControlCluster(
+                      placement: controlPlacement,
+                      clueTrigger: clueTrigger,
+                      hintTier: hintTier,
+                      throttle: throttle,
+                      onThrottleChanged: onThrottleChanged,
+                      onThrottleIncrement: onThrottleIncrement,
+                      onThrottleDecrement: onThrottleDecrement,
+                      onHint: onHint,
+                      surface: compactControlSurface,
                     ),
                   ),
-                  // Altitude indicator
-                  Flexible(
-                    child: _AltitudeIndicator(
-                      isHigh: isHighAltitude,
-                      onToggle: onAltitudeToggle,
-                    ),
-                  ),
-                ],
-              ),
+                ),
             ],
           ),
         ),
+      );
+
+  Alignment get _compactAlignment {
+    switch (controlPlacement) {
+      case ControlPlacement.left:
+        return Alignment.centerLeft;
+      case ControlPlacement.right:
+        return Alignment.centerRight;
+      case ControlPlacement.lowerCenter:
+      case ControlPlacement.sliderLeft:
+      case ControlPlacement.sliderAbove:
+        return Alignment.center;
+    }
+  }
+}
+
+class _CompactControlCluster extends StatelessWidget {
+  const _CompactControlCluster({
+    required this.placement,
+    required this.clueTrigger,
+    required this.hintTier,
+    required this.throttle,
+    required this.onThrottleChanged,
+    required this.onThrottleIncrement,
+    required this.onThrottleDecrement,
+    required this.onHint,
+    this.surface,
+  });
+
+  final ControlPlacement placement;
+  final ClueTrigger clueTrigger;
+  final int hintTier;
+  final double throttle;
+  final ValueChanged<double>? onThrottleChanged;
+  final VoidCallback? onThrottleIncrement;
+  final VoidCallback? onThrottleDecrement;
+  final VoidCallback? onHint;
+  final Widget? surface;
+
+  bool get _showHint =>
+      clueTrigger == ClueTrigger.button && hintTier < 4 && onHint != null;
+
+  @override
+  Widget build(BuildContext context) {
+    final throttleControl = ClassicThrottleControl(
+      value: throttle,
+      onChanged: onThrottleChanged ?? (_) {},
+      onIncrement: onThrottleIncrement,
+      onDecrement: onThrottleDecrement,
+    );
+    final surfaceWidget = surface ?? const SizedBox.shrink();
+    final hint = _showHint
+        ? _HintButton(tier: hintTier, onTap: onHint)
+        : const SizedBox.shrink();
+
+    switch (placement) {
+      case ControlPlacement.left:
+        return Row(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.end,
+          children: [
+            surfaceWidget,
+            const SizedBox(width: 12),
+            _CompactThrottleColumn(
+              throttleControl: throttleControl,
+              throttle: throttle,
+              hint: hint,
+              showHint: _showHint,
+              alignEnd: false,
+            ),
+          ],
+        );
+      case ControlPlacement.right:
+      case ControlPlacement.sliderLeft:
+        return Row(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.end,
+          children: [
+            _CompactThrottleColumn(
+              throttleControl: throttleControl,
+              throttle: throttle,
+              hint: hint,
+              showHint: _showHint,
+              alignEnd: true,
+            ),
+            const SizedBox(width: 12),
+            surfaceWidget,
+          ],
+        );
+      case ControlPlacement.lowerCenter:
+      case ControlPlacement.sliderAbove:
+        return Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                throttleControl,
+                if (_showHint) ...[
+                  const SizedBox(width: 10),
+                  hint,
+                ],
+              ],
+            ),
+            const SizedBox(height: 10),
+            surfaceWidget,
+          ],
+        );
+    }
+  }
+}
+
+class _CompactThrottleColumn extends StatelessWidget {
+  const _CompactThrottleColumn({
+    required this.throttleControl,
+    required this.throttle,
+    required this.hint,
+    required this.showHint,
+    required this.alignEnd,
+  });
+
+  final Widget throttleControl;
+  final double throttle;
+  final Widget hint;
+  final bool showHint;
+  final bool alignEnd;
+
+  @override
+  Widget build(BuildContext context) => Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment:
+            alignEnd ? CrossAxisAlignment.end : CrossAxisAlignment.start,
+        children: [
+          throttleControl,
+          const SizedBox(height: 8),
+          ThrottleGauge(value: throttle),
+          if (showHint) ...[
+            const SizedBox(height: 8),
+            hint,
+          ],
+        ],
       );
 }
 
@@ -518,107 +679,6 @@ class _CountryNameBar extends StatelessWidget {
         ),
       ),
     );
-  }
-}
-
-class _AltitudeIndicator extends StatelessWidget {
-  const _AltitudeIndicator({required this.isHigh, this.onToggle});
-
-  final bool isHigh;
-  final VoidCallback? onToggle;
-
-  @override
-  Widget build(BuildContext context) => GestureDetector(
-        onTap: onToggle,
-        child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-          decoration: BoxDecoration(
-            color: FlitColors.cardBackground.withOpacity(0.85),
-            borderRadius: BorderRadius.circular(20),
-            border: Border.all(
-              color: isHigh ? FlitColors.accent : FlitColors.success,
-              width: 1.5,
-            ),
-          ),
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Icon(
-                isHigh ? Icons.flight_takeoff : Icons.flight_land,
-                color: isHigh ? FlitColors.accent : FlitColors.success,
-                size: 16,
-              ),
-              const SizedBox(width: 6),
-              Text(
-                isHigh ? 'DESCEND' : 'ASCEND',
-                style: TextStyle(
-                  color: isHigh ? FlitColors.accent : FlitColors.success,
-                  fontSize: 10,
-                  fontWeight: FontWeight.w700,
-                  letterSpacing: 1.0,
-                ),
-              ),
-            ],
-          ),
-        ),
-      );
-}
-
-class _SpeedControls extends StatelessWidget {
-  const _SpeedControls({required this.current, this.onChanged});
-
-  final FlightSpeed current;
-  final ValueChanged<FlightSpeed>? onChanged;
-
-  @override
-  Widget build(BuildContext context) => Container(
-        padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 4),
-        decoration: BoxDecoration(
-          color: FlitColors.cardBackground.withOpacity(0.85),
-          borderRadius: BorderRadius.circular(20),
-          border: Border.all(color: FlitColors.cardBorder.withOpacity(0.6)),
-        ),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: FlightSpeed.values.map((speed) {
-            final isActive = speed == current;
-            return GestureDetector(
-              onTap: () => onChanged?.call(speed),
-              child: Container(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 10,
-                  vertical: 6,
-                ),
-                decoration: BoxDecoration(
-                  color: isActive
-                      ? FlitColors.accent.withOpacity(0.3)
-                      : Colors.transparent,
-                  borderRadius: BorderRadius.circular(16),
-                ),
-                child: Text(
-                  _speedLabel(speed),
-                  style: TextStyle(
-                    color: isActive ? FlitColors.accent : FlitColors.textMuted,
-                    fontSize: 10,
-                    fontWeight: FontWeight.w700,
-                    letterSpacing: 0.8,
-                  ),
-                ),
-              ),
-            );
-          }).toList(),
-        ),
-      );
-
-  String _speedLabel(FlightSpeed speed) {
-    switch (speed) {
-      case FlightSpeed.slow:
-        return 'SLOW';
-      case FlightSpeed.medium:
-        return 'MED';
-      case FlightSpeed.fast:
-        return 'FAST';
-    }
   }
 }
 

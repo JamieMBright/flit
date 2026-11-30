@@ -12,6 +12,7 @@ import '../../core/utils/haptics.dart';
 import '../../core/services/error_service.dart';
 import '../../core/services/game_settings.dart';
 import '../../core/theme/flit_colors.dart';
+import '../../core/widgets/flight_control_widgets.dart';
 import '../../core/utils/math_utils.dart';
 import '../../core/utils/report_capture.dart';
 import '../../core/widgets/mission_report_card.dart';
@@ -199,13 +200,13 @@ class PlayScreen extends ConsumerStatefulWidget {
   ConsumerState<PlayScreen> createState() => _PlayScreenState();
 }
 
-class _PlayScreenState extends ConsumerState<PlayScreen> {
+class _PlayScreenState extends ConsumerState<PlayScreen>
+    with WidgetsBindingObserver {
   late final FlitGame _game;
   GameSession? _session;
   Timer? _timer;
   Duration _elapsed = Duration.zero;
   Duration _cumulativeTime = Duration.zero;
-  bool _isHighAltitude = true;
   bool _gameReady = false;
   String? _error;
 
@@ -276,6 +277,19 @@ class _PlayScreenState extends ConsumerState<PlayScreen> {
   final GlobalKey<InkBurstOverlayState> _inkBurstKey =
       GlobalKey<InkBurstOverlayState>();
 
+  /// Key used to neutralize a compact control surface during route, lifecycle,
+  /// orientation, and settings transitions.
+  final GlobalKey<FlightControlSurfaceState> _controlSurfaceKey =
+      GlobalKey<FlightControlSurfaceState>();
+
+  ControlMode _observedControlMode = GameSettings.instance.controlMode;
+  ControlPlacement _observedControlPlacement =
+      GameSettings.instance.controlPlacement;
+  ClueTrigger _observedClueTrigger = GameSettings.instance.clueTrigger;
+  bool _observedInvertControls = GameSettings.instance.invertControls;
+  double _observedTurnSensitivity = GameSettings.instance.turnSensitivity;
+  ControlMode _tutorialControlMode = ControlMode.classic;
+
   /// Whether the interactive tutorial is active (clue hidden, controls
   /// being introduced one by one). Only true for the first campaign mission.
   bool _tutorialActive = false;
@@ -305,6 +319,8 @@ class _PlayScreenState extends ConsumerState<PlayScreen> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    GameSettings.instance.addListener(_onGameSettingsChanged);
     try {
       _sessionSeedRandom = Random(widget.dailySeed);
       _log.info(
@@ -318,16 +334,11 @@ class _PlayScreenState extends ConsumerState<PlayScreen> {
       );
       _game = FlitGame(
         onGameReady: _onGameReady,
-        onAltitudeChanged: _onAltitudeChanged,
         onError: _onGameError,
         onWaypointSet: () => _tutorialKey.currentState?.onWaypointSet(),
         // Keyboard input must advance the tutorial exactly like the on-screen
-        // buttons do — steer, speed (1/2/3) and altitude (Space/arrows/Ctrl).
+        // buttons do — steer and throttle presets count as attempts.
         onKeyboardTurn: () => _tutorialKey.currentState?.onTurnPressed(),
-        onKeyboardSpeedChanged: () =>
-            _tutorialKey.currentState?.onSpeedChanged(),
-        onKeyboardAltitudeToggle: () =>
-            _tutorialKey.currentState?.onAltitudeToggled(),
         isChallenge: widget.challengeFriendName != null,
         fuelBoostMultiplier: widget.fuelBoostMultiplier,
         planeColorScheme: widget.planeColorScheme,
@@ -397,6 +408,9 @@ class _PlayScreenState extends ConsumerState<PlayScreen> {
     _timer?.cancel();
     _autoHintTimer?.cancel();
     _gameReadyTimeout?.cancel();
+    WidgetsBinding.instance.removeObserver(this);
+    GameSettings.instance.removeListener(_onGameSettingsChanged);
+    _neutralizeFlightInput();
     // Detach the Flame game to stop its loop and release resources.
     // Without this, the game loop can outlive the widget and crash when
     // the user navigates to a different game mode.
@@ -412,6 +426,68 @@ class _PlayScreenState extends ConsumerState<PlayScreen> {
       );
     }
     super.dispose();
+  }
+
+  @override
+  void didChangeMetrics() {
+    _neutralizeFlightInput();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.inactive ||
+        state == AppLifecycleState.paused ||
+        state == AppLifecycleState.detached) {
+      _neutralizeFlightInput();
+    }
+  }
+
+  void _onGameSettingsChanged() {
+    final modeChanged =
+        _observedControlMode != GameSettings.instance.controlMode;
+    final placementChanged =
+        _observedControlPlacement != GameSettings.instance.controlPlacement;
+    final clueTriggerChanged =
+        _observedClueTrigger != GameSettings.instance.clueTrigger;
+    final steeringSettingChanged =
+        _observedInvertControls != GameSettings.instance.invertControls ||
+            _observedTurnSensitivity != GameSettings.instance.turnSensitivity;
+    _observedControlMode = GameSettings.instance.controlMode;
+    _observedControlPlacement = GameSettings.instance.controlPlacement;
+    _observedClueTrigger = GameSettings.instance.clueTrigger;
+    _observedInvertControls = GameSettings.instance.invertControls;
+    _observedTurnSensitivity = GameSettings.instance.turnSensitivity;
+    if (!modeChanged &&
+        !placementChanged &&
+        !clueTriggerChanged &&
+        !steeringSettingChanged) {
+      return;
+    }
+    _neutralizeFlightInput();
+    if (mounted) setState(() {});
+  }
+
+  void _neutralizeFlightInput() {
+    _controlSurfaceKey.currentState?.neutralize();
+    if (_gameReady) _game.neutralizeInput();
+  }
+
+  ControlMode get _activeControlMode => _tutorialActive
+      ? _tutorialControlMode
+      : GameSettings.instance.controlMode;
+
+  ControlPlacement get _activeControlPlacement => _tutorialActive
+      ? ControlPlacement.lowerCenter
+      : GameSettings.instance.controlPlacement;
+
+  ClueTrigger get _activeClueTrigger => _tutorialActive
+      ? ClueTrigger.controlDoubleTap
+      : GameSettings.instance.clueTrigger;
+
+  void _onTutorialDemoModeChanged(ControlMode mode) {
+    if (_tutorialControlMode == mode) return;
+    _neutralizeFlightInput();
+    if (mounted) setState(() => _tutorialControlMode = mode);
   }
 
   void _onGameReady() {
@@ -440,20 +516,6 @@ class _PlayScreenState extends ConsumerState<PlayScreen> {
       setState(() {
         _error = msg;
       });
-    }
-  }
-
-  void _onAltitudeChanged(bool isHigh) {
-    _log.debug('screen', 'Altitude callback', data: {'isHigh': isHigh});
-    if (mounted) {
-      setState(() {
-        _isHighAltitude = isHigh;
-      });
-      // Descending far from the target is the "wrong region" moment —
-      // fire the mission-authored coach tip (campaign only; one-shot).
-      if (!isHigh && !_game.isNearTarget()) {
-        _coachOverlayKey.currentState?.showTip('wrongRegion');
-      }
     }
   }
 
@@ -714,6 +776,7 @@ class _PlayScreenState extends ConsumerState<PlayScreen> {
     _clueGracePeriod = true;
     setState(() {
       _tutorialActive = false;
+      _tutorialControlMode = GameSettings.instance.controlMode;
       _currentClue = _session!.clue;
     });
     // Fire the firstClue coach tip now that the clue is visible.
@@ -772,16 +835,13 @@ class _PlayScreenState extends ConsumerState<PlayScreen> {
         targetPosition: _session!.targetPosition,
         clue: _session!.clue.displayText,
         heading: widget.campaignMission?.startHeading,
+        initialThrottle:
+            FlightThrottle.launchDefault(fullSpeed: widget.isDailyChallenge),
       );
 
       // Configure fuel system.
       _game.fuelEnabled = widget.enableFuel;
       _game.onFuelEmpty = _onFuelEmpty;
-
-      // Daily scramble starts in slow speed for a relaxed experience.
-      if (widget.isDailyChallenge) {
-        _game.setFlightSpeed(FlightSpeed.slow);
-      }
 
       // Play clue popup sound.
       AudioManager.instance.playSfx(SfxType.cluePop);
@@ -879,8 +939,7 @@ class _PlayScreenState extends ConsumerState<PlayScreen> {
 
     try {
       // Two ways to complete: proximity to target point OR entering the
-      // target country's borders. The border check allows high-altitude
-      // fly-over to register — the player shouldn't need to descend.
+      // target country's borders.
       final nearTarget = _game.isNearTarget(threshold: 25);
       final inTargetCountry = _game.currentCountryName != null &&
           _game.currentCountryName == _session!.targetName;
@@ -1500,6 +1559,7 @@ class _PlayScreenState extends ConsumerState<PlayScreen> {
               }
             : null,
         onExit: () {
+          _neutralizeFlightInput();
           try {
             _game.pauseEngine();
           } catch (_) {}
@@ -1520,6 +1580,7 @@ class _PlayScreenState extends ConsumerState<PlayScreen> {
 
   void _requestExit() {
     _log.info('screen', 'Exit requested by user');
+    _neutralizeFlightInput();
     final isChallenge = widget.challengeFriendName != null;
     final isDailyChallenge = widget.isDailyChallenge;
 
@@ -1958,16 +2019,12 @@ class _PlayScreenState extends ConsumerState<PlayScreen> {
                   ),
                 ),
               ),
-            // NOTE: The globe-descent OSM tile overlay was removed — animating
-            // flutter_map network tiles with per-frame rotation/zoom could not
-            // hold 60fps and made descent feel jerky. Descending now simply
-            // zooms the globe shader (smooth), and the altitude toggle + its
-            // tutorial steps are unaffected. The flat-map DescentMapView above
-            // (Uncharted / Flight School) is static and stays.
+            // The regional flat-map renderer above is static and remains
+            // separate from the normal globe flight view.
 
             // Game canvas – use builders to avoid white flash during init.
-            // In descent mode the background is transparent so the OSM map
-            // shows through, with the plane sprite rendered on top.
+            // The globe remains opaque in normal flight, with the plane sprite
+            // rendered on top.
             GameWidget(
               game: _game,
               loadingBuilder: (_) =>
@@ -2036,28 +2093,33 @@ class _PlayScreenState extends ConsumerState<PlayScreen> {
             // HUD overlay
             if (_gameReady && _session != null)
               GameHud(
-                isHighAltitude: _isHighAltitude,
                 elapsedTime: _elapsed,
                 // Suppress the clue card entirely while the interactive
                 // tutorial runs — clues are introduced only after it completes
                 // (via the 'firstClue' coach tip), so nothing unrelated shows
                 // in the top corner mid-lesson.
                 currentClue: _tutorialActive ? null : _currentClue,
-                onAltitudeToggle: _game.isFlatMapMode
-                    ? null
-                    : () {
-                        _game.plane.toggleAltitude();
-                        AudioManager.instance.playSfx(SfxType.altitudeChange);
-                        _tutorialKey.currentState?.onAltitudeToggled();
-                      },
                 onExit: _requestExit,
                 onSettings: () => showSettingsSheet(context),
-                currentSpeed: _game.flightSpeed,
-                onSpeedChanged: (speed) {
-                  setState(() {
-                    _game.setFlightSpeed(speed);
-                  });
-                  _tutorialKey.currentState?.onSpeedChanged();
+                controlMode: _activeControlMode,
+                controlPlacement: _activeControlPlacement,
+                clueTrigger: _activeClueTrigger,
+                throttle: _game.throttle,
+                compactControlSurface: _activeControlMode == ControlMode.classic
+                    ? null
+                    : _buildCompactControlSurface(context),
+                onThrottleChanged: (value) {
+                  _game.setThrottle(value);
+                  _tutorialKey.currentState?.onThrottleChanged(value);
+                  if (mounted) setState(() {});
+                },
+                onThrottleIncrement: () {
+                  _game.adjustThrottle(0.08);
+                  if (mounted) setState(() {});
+                },
+                onThrottleDecrement: () {
+                  _game.adjustThrottle(-0.08);
+                  if (mounted) setState(() {});
                 },
                 onHint: _hintTier < 4 ? _useHint : null,
                 hintTier: _hintTier,
@@ -2094,34 +2156,8 @@ class _PlayScreenState extends ConsumerState<PlayScreen> {
             // Ink-burst success animation overlay
             InkBurstOverlay(key: _inkBurstKey),
 
-            // Mobile turn buttons (L/R) — positioned at bottom corners.
-            // Use GestureDetector for press/release to get progressive turning.
-            if (_gameReady && _session != null) ...[
-              Positioned(
-                left: 16,
-                bottom: MediaQuery.of(context).padding.bottom + 80,
-                child: _TurnButton(
-                  icon: Icons.turn_left,
-                  onPressStart: () {
-                    _game.setButtonTurn(-1);
-                    _tutorialKey.currentState?.onTurnPressed();
-                  },
-                  onPressEnd: () => _game.releaseButtonTurn(),
-                ),
-              ),
-              Positioned(
-                right: 16,
-                bottom: MediaQuery.of(context).padding.bottom + 80,
-                child: _TurnButton(
-                  icon: Icons.turn_right,
-                  onPressStart: () {
-                    _game.setButtonTurn(1);
-                    _tutorialKey.currentState?.onTurnPressed();
-                  },
-                  onPressEnd: () => _game.releaseButtonTurn(),
-                ),
-              ),
-            ],
+            if (_gameReady && _session != null)
+              ..._buildFlightControls(context),
 
             // Coach overlay for campaign missions
             if (widget.campaignMission != null && _gameReady)
@@ -2138,6 +2174,7 @@ class _PlayScreenState extends ConsumerState<PlayScreen> {
                 key: _tutorialKey,
                 mission: widget.campaignMission!,
                 onComplete: _onTutorialComplete,
+                onDemoControlModeChanged: _onTutorialDemoModeChanged,
               ),
 
             // Loading overlay
@@ -2153,13 +2190,78 @@ class _PlayScreenState extends ConsumerState<PlayScreen> {
       ),
     );
   }
+
+  List<Widget> _buildFlightControls(BuildContext context) {
+    final mode = _activeControlMode;
+    final media = MediaQuery.of(context);
+    final safe = media.padding;
+    if (mode == ControlMode.classic) {
+      return [
+        Positioned(
+          left: safe.left + 12,
+          bottom: safe.bottom + 80,
+          child: _TurnButton(
+            icon: Icons.turn_left,
+            onPressStart: () {
+              _game.setButtonTurn(-1);
+              _tutorialKey.currentState?.onTurnPressed();
+            },
+            onPressEnd: () => _game.releaseButtonTurn(),
+          ),
+        ),
+        Positioned(
+          right: safe.right + 12,
+          bottom: safe.bottom + 80,
+          child: _TurnButton(
+            icon: Icons.turn_right,
+            onPressStart: () {
+              _game.setButtonTurn(1);
+              _tutorialKey.currentState?.onTurnPressed();
+            },
+            onPressEnd: () => _game.releaseButtonTurn(),
+          ),
+        ),
+      ];
+    }
+
+    return const [];
+  }
+
+  Widget _buildCompactControlSurface(BuildContext context) {
+    final media = MediaQuery.of(context);
+    final safe = media.padding;
+    final mode = _activeControlMode;
+    if (mode == ControlMode.classic) return const SizedBox.shrink();
+
+    final visualSize = (media.size.width * 0.22).clamp(88.0, 112.0);
+    final safeWidth = media.size.width - safe.left - safe.right;
+    final travelDistance = (safeWidth * 0.42).clamp(120.0, 520.0);
+    return FlightControlSurface(
+      key: _controlSurfaceKey,
+      mode: mode,
+      visualSize: visualSize,
+      travelDistance: travelDistance,
+      onSteeringChanged: (value) {
+        _game.setControlSteering(value);
+        _tutorialKey.currentState?.onControlSteering(value);
+      },
+      onThrottleChanged: (_) {},
+      onReleased: () {
+        _game.releaseJoystickTurn();
+        _game.releaseButtonTurn();
+        _tutorialKey.currentState?.onControlReleased();
+      },
+      onDoubleTap: _activeClueTrigger == ClueTrigger.controlDoubleTap
+          ? (_tutorialActive
+              ? () => _tutorialKey.currentState?.onDoubleTapClue()
+              : _useHint)
+          : null,
+      onDirectionChanged: (direction) =>
+          _tutorialKey.currentState?.onJoystickDragged(direction),
+    );
+  }
 }
 
-/// Translucent on-screen turn button for mobile/touch users.
-///
-/// Triggers on press-and-hold: [onPressStart] fires when the finger goes
-/// down, [onPressEnd] fires when it lifts. The progressive turning ramp-up
-/// is handled by FlitGame._updateTurnInput.
 class _TurnButton extends StatefulWidget {
   const _TurnButton({
     required this.icon,
